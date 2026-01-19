@@ -8,9 +8,12 @@ import './ChatRoom.css'
 function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
   const [messages, setMessages] = useState([])
   const [isAnyoneTyping, setIsAnyoneTyping] = useState(false)
+  const [usersTyping, setUsersTyping] = useState([])
+  const [usersMap, setUsersMap] = useState({})
   const [isConnected, setIsConnected] = useState(false)
   const [connectionError, setConnectionError] = useState('')
   const [messageInput, setMessageInput] = useState('')
+  const [isCurrentUserTyping, setIsCurrentUserTyping] = useState(false)
   const [isNewRoom, setIsNewRoom] = useState(roomId === 'NEW_ROOM')
   const [actualRoomId, setActualRoomId] = useState(roomId)
   
@@ -19,11 +22,15 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
   const typingTimeoutRef = useRef(null)
   const joinAttemptTimeRef = useRef(null)
   const joinTimeoutRef = useRef(null)
+  const collectingHistoryRef = useRef(false)
+  const historyTimeoutRef = useRef(null)
   
   const nicknameRef = useRef(nickname)
   const isNewRoomRef = useRef(isNewRoom)
   const actualRoomIdRef = useRef(actualRoomId)
   const isConnectedRef = useRef(isConnected)
+  const usersMapRef = useRef({})
+  const messagesRef = useRef([])
   
   useEffect(() => {
     nicknameRef.current = nickname
@@ -31,6 +38,14 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
     actualRoomIdRef.current = actualRoomId
     isConnectedRef.current = isConnected
   }, [nickname, isNewRoom, actualRoomId, isConnected])
+
+  useEffect(() => {
+    messagesRef.current = messages
+  }, [messages])
+
+  useEffect(() => {
+    usersMapRef.current = usersMap
+  }, [usersMap])
 
   const scrollToBottom = () => {
     if (messagesEndRef.current) {
@@ -98,8 +113,26 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
               }
             }, 3000)
             
-            await client.joinChatRoom(currentNickname, currentRoomId)
-            console.log('Room joined successfully')
+            collectingHistoryRef.current = true
+            
+            try {
+              const messageList = await client.joinChatRoom(currentNickname, currentRoomId)
+              console.log('Room joined successfully')
+              
+              if (messageList && messageList.messages && Array.isArray(messageList.messages)) {
+                console.log('Loading', messageList.messages.length, 'previous messages from server')
+                setMessages(messageList.messages)
+                collectingHistoryRef.current = false
+              } else {
+                console.log('No previous messages returned from joinChatRoom, waiting for MESSAGE_LIST')
+                setTimeout(() => {
+                  collectingHistoryRef.current = false
+                }, 2000)
+              }
+            } catch (joinError) {
+              console.error('Error in joinChatRoom:', joinError)
+              throw joinError
+            }
             
             if (joinTimeoutRef.current) {
               clearTimeout(joinTimeoutRef.current)
@@ -159,7 +192,12 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
       },
 
       onMessage: (message) => {
-        console.log('Received message:', message)
+        console.log('=== MESSAGE RECEIVED ===')
+        console.log('Type:', message.type)
+        console.log('Type value:', SocketMessageTypes.MESSAGE_LIST)
+        console.log('Type match:', message.type === SocketMessageTypes.MESSAGE_LIST)
+        console.log('Data:', message.data)
+        console.log('Full message:', JSON.stringify(message, null, 2))
 
         if (message.type && message.data) {
           const messageData = message.data
@@ -180,15 +218,107 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
           }
         }
 
-        if (message.type === SocketMessageTypes.SEND_MESSAGE) {
+        const messageType = message.type
+        
+        if (messageType === 'sendMessage' || messageType === SocketMessageTypes.SEND_MESSAGE) {
           const chatMessage = message.data
-          setMessages((prev) => [...prev, chatMessage])
-        } else if (message.type === SocketMessageTypes.MESSAGE_LIST) {
-          const messageList = message.data
-          setMessages(messageList.messages || [])
-        } else if (message.type === SocketMessageTypes.SET_TYPING_PRESENCE) {
+          
+          if (chatMessage.userNickname) {
+            if (chatMessage.permId) {
+              setUsersMap(prev => {
+                const updated = { ...prev, [chatMessage.permId]: chatMessage.userNickname }
+                usersMapRef.current = updated
+                return updated
+              })
+            }
+            if (chatMessage.userId) {
+              setUsersMap(prev => {
+                const updated = { ...prev, [chatMessage.userId]: chatMessage.userNickname }
+                usersMapRef.current = updated
+                return updated
+              })
+            }
+          }
+          
+          setMessages((prev) => {
+            const exists = prev.some(m => m.messageId && chatMessage.messageId && m.messageId === chatMessage.messageId)
+            if (exists) return prev
+            
+            return [...prev, chatMessage]
+          })
+        } else if (messageType === 'messageList' || messageType === 'MESSAGE_LIST' || messageType === SocketMessageTypes.MESSAGE_LIST) {
+          console.log('=== MESSAGE_LIST DETECTED ===')
+          collectingHistoryRef.current = false
+          if (historyTimeoutRef.current) {
+            clearTimeout(historyTimeoutRef.current)
+            historyTimeoutRef.current = null
+          }
+          
+          const messageListData = message.data
+          let messagesArray = []
+          
+          if (Array.isArray(messageListData)) {
+            messagesArray = messageListData
+          } else if (messageListData && messageListData.messages && Array.isArray(messageListData.messages)) {
+            messagesArray = messageListData.messages
+          }
+          
+          console.log('Loading', messagesArray.length, 'previous messages from server via MESSAGE_LIST')
+          if (messagesArray.length > 0) {
+            setMessages(messagesArray)
+          } else {
+            setMessages([])
+          }
+        } else if (messageType === 'setTypingPresence' || messageType === SocketMessageTypes.SET_TYPING_PRESENCE) {
           const typingData = message.data
           setIsAnyoneTyping(typingData.anyoneTyping || false)
+          
+          if (typingData.anyoneTyping && typingData.usersTyping && Array.isArray(typingData.usersTyping) && typingData.usersTyping.length > 0) {
+            const currentMap = usersMapRef.current
+            const currentMessages = messagesRef.current
+            const currentNickname = nicknameRef.current
+            
+            const typingNames = typingData.usersTyping.map(identifier => {
+              if (currentMap[identifier]) {
+                return currentMap[identifier]
+              }
+              const messageUser = currentMessages.find(m => 
+                m.permId === identifier || 
+                m.userId === identifier ||
+                m.socketConnectionId === identifier
+              )
+              if (messageUser?.userNickname) {
+                return messageUser.userNickname
+              }
+              return null
+            }).filter(name => name && name !== currentNickname && name !== nickname)
+            
+            if (typingNames.length > 0) {
+              setUsersTyping(typingNames)
+            } else {
+              setUsersTyping([])
+            }
+          } else {
+            setUsersTyping([])
+          }
+        } else if (messageType === 'userList') {
+          const userList = Array.isArray(message.data) ? message.data : []
+          const newUsersMap = {}
+          userList.forEach(user => {
+            if (user.userSettings?.userNickname) {
+              if (user.permId) {
+                newUsersMap[user.permId] = user.userSettings.userNickname
+              }
+              if (user.socketConnectionId) {
+                newUsersMap[user.socketConnectionId] = user.userSettings.userNickname
+              }
+            }
+          })
+          setUsersMap(prev => {
+            const updated = { ...prev, ...newUsersMap }
+            usersMapRef.current = updated
+            return updated
+          })
         }
       },
 
@@ -264,6 +394,8 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
       clearTimeout(typingTimeoutRef.current)
     }
 
+    setIsCurrentUserTyping(true)
+
     try {
       clientRef.current.sendMessage(SocketMessageTypes.SET_TYPING_PRESENCE, {
         typing: true,
@@ -284,6 +416,8 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
       clearTimeout(typingTimeoutRef.current)
       typingTimeoutRef.current = null
     }
+
+    setIsCurrentUserTyping(false)
 
     try {
       clientRef.current.sendMessage(SocketMessageTypes.SET_TYPING_PRESENCE, {
@@ -378,14 +512,38 @@ function ChatRoom({ roomId, nickname, onLeave, onRoomError }) {
                   </span>
                 </div>
               )}
-              <div className="message-body">{message.body}</div>
+              <div className="message-body">
+                {(() => {
+                  if (message.isSystemMessage && message.body) {
+                    const bodyLower = message.body.toLowerCase()
+                    const userName = message.userNickname || 
+                                       (message.permId && usersMap[message.permId]) ||
+                                       (message.userId && usersMap[message.userId]) ||
+                                       'Someone'
+                    
+                    if (bodyLower.includes('left') || bodyLower.includes('left the party')) {
+                      return `${userName} left`
+                    } else if (bodyLower.includes('created the party')) {
+                      return `${userName} created the party 🎉`
+                    } else if (bodyLower.includes('joined the party')) {
+                      return `${userName} joined the party 🎉`
+                    }
+                  }
+                  return message.body
+                })()}
+              </div>
             </div>
           )
         })}
 
-        {isAnyoneTyping && (
+        {isAnyoneTyping && !isCurrentUserTyping && usersTyping.length > 0 && (
           <div className="typing-indicator">
-            <span>Someone is typing...</span>
+            <span>
+              {usersTyping.length === 1 
+                ? `${usersTyping[0]} is typing...`
+                : `${usersTyping.join(', ')} are typing...`
+              }
+            </span>
           </div>
         )}
 
